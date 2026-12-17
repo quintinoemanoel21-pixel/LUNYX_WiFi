@@ -3,6 +3,9 @@ package com.lunyx.wifi
 import android.Manifest
 import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.net.Uri
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
@@ -14,6 +17,10 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import com.google.mlkit.vision.barcode.BarcodeScannerOptions
+import com.google.mlkit.vision.barcode.BarcodeScanning
+import com.google.mlkit.vision.barcode.common.Barcode
+import com.google.mlkit.vision.common.InputImage
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -46,6 +53,11 @@ class MainActivity : ComponentActivity() {
     private var scanCallback by mutableStateOf<List<WifiRow>>(emptyList())
     private var scanMessage by mutableStateOf("Toque em atualizar para procurar redes próximas.")
     private var scanReceiverRegistered = false
+    private var qrResult by mutableStateOf<WifiQrData?>(null)
+    private var qrMessage by mutableStateOf("Importe uma imagem do QR Code de compartilhamento do Wi-Fi.")
+    private val qrImagePicker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) readWifiQr(uri)
+    }
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -67,6 +79,14 @@ class MainActivity : ComponentActivity() {
                     context = this,
                     networks = scanCallback,
                     scanMessage = scanMessage,
+                    qrResult = qrResult,
+                    qrMessage = qrMessage,
+                    onPickQr = { qrImagePicker.launch("image/*") },
+                    onCopyPassword = { value ->
+                        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        clipboard.setPrimaryClip(ClipData.newPlainText("Senha Wi-Fi", value))
+                        qrMessage = "Senha copiada."
+                    },
                     onScan = ::requestScanPermission,
                     onLogout = { }
                 )
@@ -120,6 +140,35 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun readWifiQr(uri: Uri) {
+        qrResult = null
+        qrMessage = "Lendo QR Code..."
+        try {
+            val image = InputImage.fromFilePath(this, uri)
+            val options = BarcodeScannerOptions.Builder()
+                .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
+                .build()
+            val scanner = BarcodeScanning.getClient(options)
+            scanner.process(image)
+                .addOnSuccessListener { codes ->
+                    val raw = codes.firstNotNullOfOrNull { it.rawValue }
+                    val parsed = raw?.let { parseWifiQr(it) }
+                    if (parsed != null) {
+                        qrResult = parsed
+                        qrMessage = "QR Code Wi-Fi reconhecido."
+                    } else {
+                        qrMessage = "Não encontrei um QR Code de compartilhamento Wi-Fi válido nessa imagem."
+                    }
+                }
+                .addOnFailureListener {
+                    qrMessage = "Não foi possível ler a imagem. Tente uma captura mais nítida."
+                }
+                .addOnCompleteListener { scanner.close() }
+        } catch (_: Exception) {
+            qrMessage = "Não foi possível abrir essa imagem."
+        }
+    }
+
     private var scanReceiver: BroadcastReceiver? = null
 
     override fun onDestroy() {
@@ -131,12 +180,52 @@ class MainActivity : ComponentActivity() {
 }
 
 private data class WifiRow(val ssid: String, val level: Int, val security: String)
+private data class WifiQrData(val ssid: String, val password: String?, val security: String)
+
+private fun parseWifiQr(raw: String): WifiQrData? {
+    if (!raw.startsWith("WIFI:", ignoreCase = true)) return null
+    val body = raw.substringAfter(':')
+    val fields = linkedMapOf<String, String>()
+    var key = StringBuilder()
+    var value = StringBuilder()
+    var readingValue = false
+    var escaped = false
+
+    fun saveField() {
+        if (key.isNotEmpty()) fields[key.toString()] = value.toString()
+        key = StringBuilder()
+        value = StringBuilder()
+        readingValue = false
+    }
+
+    for (ch in body) {
+        if (escaped) {
+            (if (readingValue) value else key).append(ch)
+            escaped = false
+        } else when (ch) {
+            '\\' -> escaped = true
+            ':' -> if (!readingValue) readingValue = true else value.append(ch)
+            ';' -> saveField()
+            else -> (if (readingValue) value else key).append(ch)
+        }
+    }
+    if (key.isNotEmpty()) saveField()
+
+    val ssid = fields["S"]?.takeIf { it.isNotBlank() } ?: return null
+    val password = fields["P"]?.takeIf { it.isNotEmpty() }
+    val security = fields["T"]?.takeIf { it.isNotBlank() } ?: "Não informada"
+    return WifiQrData(ssid, password, security)
+}
 
 @Composable
 private fun LunyxApp(
     context: Context,
     networks: List<WifiRow>,
     scanMessage: String,
+    qrResult: WifiQrData?,
+    qrMessage: String,
+    onPickQr: () -> Unit,
+    onCopyPassword: (String) -> Unit,
     onScan: () -> Unit,
     onLogout: () -> Unit
 ) {
@@ -191,11 +280,20 @@ private fun LunyxApp(
             }
         )
     } else {
-        Dashboard(networks, scanMessage, onScan) {
-            loggedIn = false
-            password = ""
-            onLogout()
-        }
+        Dashboard(
+            networks = networks,
+            scanMessage = scanMessage,
+            qrResult = qrResult,
+            qrMessage = qrMessage,
+            onPickQr = onPickQr,
+            onCopyPassword = onCopyPassword,
+            onScan = onScan,
+            onLogout = {
+                loggedIn = false
+                password = ""
+                onLogout()
+            }
+        )
     }
 }
 
@@ -264,7 +362,14 @@ private fun fieldColors() = OutlinedTextFieldDefaults.colors(
 
 @Composable
 private fun Dashboard(
-    networks: List<WifiRow>, scanMessage: String, onScan: () -> Unit, onLogout: () -> Unit
+    networks: List<WifiRow>,
+    scanMessage: String,
+    qrResult: WifiQrData?,
+    qrMessage: String,
+    onPickQr: () -> Unit,
+    onCopyPassword: (String) -> Unit,
+    onScan: () -> Unit,
+    onLogout: () -> Unit
 ) {
     Column(Modifier.fillMaxSize().background(Bg).padding(18.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -274,7 +379,38 @@ private fun Dashboard(
             }
             TextButton(onClick = onLogout) { Text("SAIR", color = Muted) }
         }
-        Spacer(Modifier.height(22.dp))
+        Spacer(Modifier.height(16.dp))
+        Card(colors = CardDefaults.cardColors(containerColor = Panel),
+            shape = RoundedCornerShape(18.dp)) {
+            Column(Modifier.fillMaxWidth().padding(14.dp)) {
+                Text("Ler QR Code de Wi-Fi", color = White, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(4.dp))
+                Text("Importe a imagem do QR Code compartilhado pelo Android para visualizar os dados nele contidos.",
+                    color = Muted, fontSize = 11.sp)
+                Spacer(Modifier.height(10.dp))
+                Button(onClick = onPickQr, modifier = Modifier.fillMaxWidth()) {
+                    Text("IMPORTAR QR CODE")
+                }
+                Text(qrMessage, color = Blue, fontSize = 11.sp)
+                if (qrResult != null) {
+                    Spacer(Modifier.height(8.dp))
+                    Text("Rede: ${qrResult.ssid}", color = White, fontWeight = FontWeight.SemiBold)
+                    Text("Segurança: ${qrResult.security}", color = Muted, fontSize = 11.sp)
+                    if (qrResult.password != null) {
+                        Text("Senha: ${qrResult.password}", color = White, fontSize = 14.sp)
+                        Spacer(Modifier.height(6.dp))
+                        OutlinedButton(onClick = { onCopyPassword(qrResult.password) },
+                            modifier = Modifier.fillMaxWidth()) {
+                            Text("COPIAR SENHA")
+                        }
+                    } else {
+                        Text("Este QR Code não contém senha (rede aberta ou sem senha informada).",
+                            color = Muted, fontSize = 11.sp)
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(16.dp))
         Text("Redes próximas", color = White, fontSize = 23.sp, fontWeight = FontWeight.Bold)
         Text("Identifica redes visíveis e informações públicas do sinal.", color = Muted, fontSize = 12.sp)
         Spacer(Modifier.height(14.dp))
@@ -315,14 +451,13 @@ private fun Dashboard(
                 Text("Privacidade e autorização", color = Blue, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    "A lista mostra apenas nome, intensidade do sinal e tipo de segurança anunciado. " +
-                    "Não revela senhas nem permite entrar em redes sem autorização.",
+                    "A busca de redes próximas não revela senhas. A senha só é exibida quando está presente em um QR Code de Wi-Fi que você selecionou para importar.",
                     color = Muted, fontSize = 11.sp
                 )
             }
         }
         Spacer(Modifier.height(8.dp))
-        Text("LUNYX WiFi • v1.1.0", color = Muted, fontSize = 10.sp,
+        Text("LUNYX WiFi • v1.2.0", color = Muted, fontSize = 10.sp,
             modifier = Modifier.align(Alignment.CenterHorizontally))
     }
 }

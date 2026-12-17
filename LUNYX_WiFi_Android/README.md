@@ -31,3 +31,15 @@ Aplicativo Android nativo em Kotlin + Jetpack Compose, com interface preta e azu
 
 ## Antes de uma publicação
 Faça testes em diferentes aparelhos e versões do Android, revise a política de privacidade, configure assinatura de release e faça revisão de segurança. Para contas reais multiaparelho, será necessário integrar um backend de autenticação e banco de dados.
+
+
+## Leitura de QR Code Wi-Fi (v1.2.0)
+
+Na tela principal, use **Importar QR Code** e selecione uma imagem do QR Code
+gerado pelo recurso de compartilhamento de Wi-Fi do Android. O app lê o formato
+`WIFI:` e mostra o SSID, o tipo de segurança e a senha que estiver codificada
+na própria imagem. A senha pode ser copiada.
+
+O app não extrai senhas do sistema, não descobre senhas de redes próximas e não
+tenta autenticar-se em redes. Não é necessária permissão de câmera: a imagem é
+selecionada pelo seletor de arquivos/fotos do Android.
