@@ -12,3 +12,7 @@
 
 pkg/
 src/
+
+# Android application sources
+!LUNYX_WiFi_Android/app/src/
+!LUNYX_WiFi_Android/app/src/**
